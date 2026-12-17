@@ -462,6 +462,25 @@ function showAutoSubmitDialog(score, comment, subScores, extraInfo) {
         subSum = subScores.reduce((s, u) => s + (u.score || 0), 0);
     }
     const scoreMismatch = subSum !== null && Math.abs(subSum - score) > 0.01;
+    const pointCheck = (typeof validatePointSum === 'function' && scoringDetails)
+        ? validatePointSum(scoringDetails['评分依据'] || '', score) : { ok: null };
+    const pointMismatch = pointCheck.ok === false;
+    // 历史模式：置信度/错因/定档（extraInfo 优先，缺失时从评分段落解析）
+    const historyMeta = extraInfo?.historyMeta
+        || ((typeof parseHistoryMeta === 'function' && scoringDetails) ? parseHistoryMeta(scoringDetails) : null);
+    const lowConfidence = (typeof isLowConfidence === 'function') && isLowConfidence(historyMeta);
+    const cfgForLevels = runContext.configuration || PresetManager.getCurrentConfig?.() || {};
+    const levelMode = (typeof historyGradeMode === 'function') && historyGradeMode(cfgForLevels) === 'level' && isHistoryMode(cfgForLevels);
+    const levelCheck = (levelMode && historyMeta?.level && typeof validateLevelScore === 'function')
+        ? validateLevelScore(historyMeta.level.name, score,
+            normalizeHistoryLevels(cfgForLevels, PresetManager.getMaxScore?.() || 0))
+        : { ok: null };
+    const levelMismatch = levelCheck.ok === false;
+    const historyStrictnessTag = (typeof isHistoryMode === 'function' && isHistoryMode(cfgForLevels)
+        && typeof historyStrictnessLabel === 'function')
+        ? '<small class="asd-current-mode" title="历史学科评分口径">历史·' + escAi(historyStrictnessLabel(cfgForLevels)) + '口径</small>' : '';
+    // 低置信度或档位越界：无人值守也不自动提交，停下等教师确认
+    const holdForReview = !batchView && (lowConfidence || levelMismatch);
 
     if (!batchView) window.aiGradingState.countdownPaused = false;
     const studentAnswer = escAi(getGradingOutputText(rawStudentAnswer, runContext.configuration, '识别答案', '未能识别'));
@@ -482,7 +501,7 @@ function showAutoSubmitDialog(score, comment, subScores, extraInfo) {
         return { seconds: unattended ? 1 : 5, paced: false };
     }
     const initialDelay = sampleDelay(mode);
-    const showCountdown = canCountDown && !isTrial;
+    const showCountdown = canCountDown && !isTrial && !holdForReview;
 
     const headerLabel = batchView ? escAi(batchView.label) : isTrial ? '试改确认' : '批改完成';
     const modeTag = needsConfirmation ? '<small class="asd-current-mode">' + GRADING_MODE_LABELS.trial + '</small>' : '';
@@ -684,7 +703,7 @@ function showAutoSubmitDialog(score, comment, subScores, extraInfo) {
         </style>
         <div class="asd-overlay"></div>
         <div class="asd-header" id="asd-drag-handle" style="cursor:move;">
-            <span id="asd-heading"><span class="asd-heading-text">${headerLabel}</span> ${batchView ? '' : modeTag}${pacingTag}${blankTag}</span>
+            <span id="asd-heading"><span class="asd-heading-text">${headerLabel}</span> ${batchView ? '' : modeTag}${historyStrictnessTag}${pacingTag}${blankTag}</span>
             <div class="asd-window-controls" style="display:flex;gap:6px;margin-left:auto;">
                 <button id="minimize-btn" style="background:none;border:1px solid #d8dee8;border-radius:6px;width:28px;height:28px;cursor:pointer;font-size:14px;color:#666;display:flex;align-items:center;justify-content:center;" aria-label="最小化评分弹窗" data-fp-tooltip="最小化">—</button>
             </div>
@@ -705,7 +724,11 @@ function showAutoSubmitDialog(score, comment, subScores, extraInfo) {
                     </div>
                     <div class="asd-score-meta">
                         <div class="asd-score-label">最终得分</div>
-                        ${subScores && subScores.length > 0 ? `<div style="font-size:12px;color:#86868b;">满分 ${maxScore}</div>` : ''}
+                        ${pointMismatch ? `
+                <div style="margin:8px 0 12px;padding:10px 14px;background:#FFF8E1;border:1px solid #FFE082;border-radius:8px;font-size:12px;color:#8D6E00;line-height:1.6;">
+                    ⚠️ <b>逐条得分不一致</b>：评分依据中 ${pointCheck.count} 条得分点合计 ${pointCheck.sum} 分，与总分 ${score} 分不一致，请核对后再提交（宽泛化给分常见信号）。
+                </div>` : ''}
+                ${subScores && subScores.length > 0 ? `<div style="font-size:12px;color:#86868b;">满分 ${maxScore}</div>` : ''}
                         ${diligence && diligence.bonus > 0 ? `<div style="font-size:12px;color:#34A853;font-weight:500;">准确性 ${diligence.accuracyScore} + 勤勉 +${diligence.bonus}</div>` : ''}
                     </div>
                 </div>
@@ -713,6 +736,21 @@ function showAutoSubmitDialog(score, comment, subScores, extraInfo) {
                 <div style="margin:8px 0 12px;padding:10px 14px;background:#FFF8E1;border:1px solid #FFE082;border-radius:8px;font-size:12px;color:#8D6E00;line-height:1.6;">
                     ⚠️ <b>分数不一致提示</b>：最终得分 ${score} 与各小题之和 ${subSum} 不一致（各小题会分别填入平台，请以小题为准，核对后再提交）
                 </div>` : ''}
+                ${historyMeta?.confidence ? `
+                <div style="margin:8px 0 12px;padding:10px 14px;background:${lowConfidence ? '#FFF8E1' : 'rgba(0,0,0,0.02)'};border:1px solid ${lowConfidence ? '#FFE082' : 'rgba(0,0,0,0.04)'};border-radius:8px;font-size:12px;color:${lowConfidence ? '#8D6E00' : '#4a4a4a'};line-height:1.6;">
+                    ${lowConfidence ? '⚠️ <b>AI没把握，建议人工复核</b>：' : ''}置信度 <b>${historyMeta.confidence.value}</b>${historyMeta.confidence.reason ? '，' + escAi(historyMeta.confidence.reason) : ''}${lowConfidence && isUnattended ? '（无人值守已暂停自动提交，等教师确认）' : ''}
+                </div>` : ''}
+                ${levelMismatch ? `
+                <div style="margin:8px 0 12px;padding:10px 14px;background:#FFF8E1;border:1px solid #FFE082;border-radius:8px;font-size:12px;color:#8D6E00;line-height:1.6;">
+                    ⚠️ <b>档位与分数不一致</b>：AI 定档「${escAi(historyMeta.level.name)}」（${levelCheck.level.min}–${levelCheck.level.max}分），但得分 ${score} 分不在该档区间内，已拦截自动提交，请核对后再提交。
+                </div>` : ''}
+                ${historyMeta?.level?.name ? `
+                <div class="asd-info-block"><div class="asd-info-label">定档</div>
+                <div style="font-size:13px;color:#1d1d1f;">${escAi(historyMeta.level.name)}${historyMeta.level.reason ? '：' + escAi(historyMeta.level.reason) : ''}${historyMeta.level.gap ? '<br>距上一档差什么：' + escAi(historyMeta.level.gap) : ''}</div></div>` : ''}
+                ${historyMeta?.errorTypes?.length ? `
+                <div class="asd-info-block"><div class="asd-info-label">错因诊断（不影响分数）</div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px;">${historyMeta.errorTypes.map(e => `<span title="${escAi(e.evidence || '')}" style="padding:3px 10px;border-radius:999px;font-size:12px;background:${e.severity === '高' ? '#FDECEA' : '#FFF8E1'};color:${e.severity === '高' ? '#B3261E' : '#8D6E00'};border:1px solid ${e.severity === '高' ? '#F5C6C2' : '#FFE082'};">${escAi(e.type)}（${escAi(e.severity)}）</span>`).join('')}</div>
+                <div style="font-size:12px;color:#666;line-height:1.7;">${historyMeta.errorTypes.map(e => escAi(e.type) + '：' + escAi(e.evidence || '')).join('<br>')}</div></div>` : ''}
                 ${subScores && subScores.length > 0 ? `
                 <div class="asd-info-block">
                     <div class="asd-info-label">各小题得分</div>
@@ -1152,6 +1190,10 @@ function showAutoSubmitDialog(score, comment, subScores, extraInfo) {
                     diligenceLevel: (rawExtraInfo && rawExtraInfo.diligence?.level) || 0,
                     diligenceBonus: (rawExtraInfo && rawExtraInfo.diligence?.bonus) || 0,
                     diligenceReason: (rawExtraInfo && rawExtraInfo.diligence?.reason) || '',
+                    confidence: rawExtraInfo?.historyMeta?.confidence?.value ?? null,
+                    confidenceReason: rawExtraInfo?.historyMeta?.confidence?.reason || '',
+                    errorTypes: rawExtraInfo?.historyMeta?.errorTypes || [],
+                    levelInfo: rawExtraInfo?.historyMeta?.level || null,
                     durationMs: humanPacingRecordCfg.recordDuration !== false ? durationMs : null,
                     pacingDelayMs: hpState.lastDelayMs || 0
                 };
@@ -1330,7 +1372,7 @@ function showAutoSubmitDialog(score, comment, subScores, extraInfo) {
         state.humanPacing.lastDelayMs = delay.paced ? delay.seconds * 1000 : 0;
         dialog.querySelector('.asd-pacing').textContent = delay.paced && mode !== 'trial' ? `[拟人节奏 · 延迟 ${delay.seconds}s]` : '';
         const block = dialog.querySelector('.asd-countdown');
-        if (!canCountDown || mode === 'trial' || state.countdownPaused) {
+        if (!canCountDown || mode === 'trial' || holdForReview || state.countdownPaused) {
             block.removeAttribute('id');
             block.textContent = state.countdownPaused ? '已暂停' : '等待教师确认';
             block.style.width = 'auto';

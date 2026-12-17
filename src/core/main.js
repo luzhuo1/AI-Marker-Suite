@@ -684,6 +684,7 @@ async function startAutoGrading(resumeAttempts = 0) {
             showAutoSubmitDialog(finalScore, result.comment, dialogUnitScores, {
                 runContext,
                 scoringDetails,
+                historyMeta: result.historyMeta || null,
                 answerStatus: getGradingAnswerStatus(result),
                 dualEval: result.dualEval || null,
                 gradingModel: result.gradingModel,

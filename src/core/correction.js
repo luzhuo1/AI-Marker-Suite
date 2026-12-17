@@ -286,6 +286,30 @@ function showCorrectionPanel(context) {
     let savedSubScoreValues = {};  // { index: value }
     let savedManualTotal = '';
     let savedReasonText = '';
+    let historyGlossaryPendingIds = [];
+    function queueCorrectionGlossary(newRubricText) {
+        if (!context.config?.historyMode || typeof queueHistoryGlossaryFromCorrection !== 'function') return [];
+        const added = queueHistoryGlossaryFromCorrection({
+            config: context.config,
+            teacherReason: feedback?.teacherReason || savedReasonText || '',
+            oldRubric: extractFieldText(context.config.rubric),
+            newRubric: newRubricText || ''
+        });
+        const candidateTerms = new Set((typeof extractHistoryGlossaryCandidatesFromCorrection === 'function'
+            ? extractHistoryGlossaryCandidatesFromCorrection({
+                teacherReason: feedback?.teacherReason || savedReasonText || '',
+                oldRubric: extractFieldText(context.config.rubric),
+                newRubric: newRubricText || ''
+            }) : []).map(c => normalizeHistoryGlossaryText(c.term)));
+        historyGlossaryPendingIds = loadHistoryGlossary().pending
+            .filter(p => candidateTerms.has(normalizeHistoryGlossaryText(p.term)))
+            .map(p => p.id);
+        const container = document.getElementById('cor-history-glossary');
+        if (container && typeof renderHistoryGlossaryPending === 'function') {
+            renderHistoryGlossaryPending(container, historyGlossaryPendingIds);
+        }
+        return added;
+    }
 
     function updateStepsBar() {
         const bar = document.getElementById('cor-steps-bar');
@@ -552,6 +576,8 @@ function showCorrectionPanel(context) {
             e.stopPropagation();
             const fb = collectFeedback(body);
             if (!fb) return;
+            feedback = fb;
+            queueCorrectionGlossary('');
             confirmScore(fb, null, null);
         };
         // 下一步分析：进入提示词优化
@@ -581,6 +607,7 @@ function showCorrectionPanel(context) {
                     <div class="cor-preview-box" id="cor-rubric-preview" style="position:relative;min-height:48px;padding:9px 12px;background:rgba(0,0,0,0.02);border:1px solid rgba(0,0,0,0.08);border-radius:8px;font-size:13px;line-height:1.6;color:#1a1a1a;cursor:pointer;word-break:break-word;" title="点击编辑"></div>
                 </div>
             </div>
+            <div id="cor-history-glossary"></div>
         `;
         footer.innerHTML = `
             <button class="ai-modal-btn-cancel" id="cor-cancel2">返回修改</button>
@@ -721,6 +748,7 @@ function showCorrectionPanel(context) {
             }
             corRenderPreview('cor-answer-preview', editedAnswer);
             corRenderPreview('cor-rubric-preview', editedRubric);
+            queueCorrectionGlossary(editedRubric);
 
             const confirmBtn = document.getElementById('cor-confirm-score');
             if (confirmBtn) {
@@ -728,6 +756,7 @@ function showCorrectionPanel(context) {
                 confirmBtn.onclick = e => {
                     e.stopPropagation();
                     console.log(`📝 [纠错] 确认提交 — 教师分数: ${feedback.teacherScore}, 新答案长度: ${(extractFieldText(editedAnswerData)||'').length}, 新标准长度: ${(extractFieldText(editedRubricData)||'').length}`);
+                    queueCorrectionGlossary(extractFieldText(editedRubricData));
                     confirmScore(feedback, editedAnswerData, editedRubricData);
                 };
             }

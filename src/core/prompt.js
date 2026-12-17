@@ -180,6 +180,7 @@ function buildStructuredPrompt(config) {
     if (answerText) prompt += `\n【参考答案】\n${answerText}`;
     if (rubricText) prompt += `\n【评分标准】\n${rubricText}`;
     prompt += `\n【满分】\n${maxScoreText}`;
+    if (typeof buildHistoryPromptSection === 'function') prompt += buildHistoryPromptSection(config);
 
     if (isScoreOnlyMode(config)) {
         // 精简模式：只输出分数，省去答案复述/评分依据/分数计算（教师实测约 3 倍提速）
@@ -314,8 +315,13 @@ function parseStructuredResponse(text, maxScore) {
         if (reasonMatch) diligenceReason = reasonMatch[1].trim();
     }
 
+    const historyMeta = (typeof parseHistoryMeta === 'function') ? parseHistoryMeta(sections) : null;
     return {
         studentAnswer: studentAnswer,
+        historyMeta: historyMeta,
+        confidence: historyMeta ? historyMeta.confidence : null,
+        errorTypes: historyMeta ? historyMeta.errorTypes : [],
+        levelInfo: historyMeta ? historyMeta.level : null,
         answerStatus: sections['作答状态'] || '',
         _answerProvided: !!sections['答案复述'],
         score: finalScore,
@@ -509,6 +515,7 @@ ${resultB.calculation ? `老师B分数计算：${resultB.calculation}` : ''}
     if (answerText) prompt += `\n【参考答案】\n${answerText}`;
     if (rubricText) prompt += `\n【评分标准】\n${rubricText}`;
     prompt += `\n【满分】\n${maxScoreText}`;
+    if (typeof buildHistoryPromptSection === 'function') prompt += buildHistoryPromptSection(config);
 
     if (hasSub) {
         prompt += `\n【各小题评分要求】\n`;
@@ -610,6 +617,7 @@ function buildSubQuestionPrompt(config) {
     if (answerText) prompt += `\n【参考答案】\n${answerText}`;
     if (rubricText) prompt += `\n【评分标准】\n${rubricText}`;
     if (totalMaxScore > 0) prompt += `\n【满分】\n满分${totalMaxScore}分`;
+    if (typeof buildHistoryPromptSection === 'function') prompt += buildHistoryPromptSection(config);
 
     prompt += `\n【各小题评分要求】\n`;
     for (const sq of config.subQuestions) {

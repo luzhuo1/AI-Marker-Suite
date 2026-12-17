@@ -65,6 +65,7 @@ const CORE_MODULES = [
     'marker-account.js',
     'telemetry.js',
     'ai-engine.js',      // ProviderManager + callAI (需在 ui-settings 之前)
+    'history-mode.js',    // 历史学科模式（需在 prompt.js 之前）
     'prompt.js',          // buildPrompt + parse 函数 (需在 ui-settings 之前)
     'ui-markdown.js',     // Markdown 渲染器 + 全屏编辑器 (需在 ui-settings 之前)
     'ui-settings.js',

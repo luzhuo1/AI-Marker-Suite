@@ -651,7 +651,7 @@ const HistoryManager = {
     exportCSV(records) {
         records = records || this.records;
         // 注意：新列一律追加在末尾，避免破坏既有列序（下游按列号解析的用户不受影响）
-        const header = '时间,配置方案,模式,AI分数,最终分数,是否纠错,纠错理由,识别答案,AI评语,勤勉等级,勤勉加分,勤勉依据,双评模式,老师A得分,老师A评分依据,老师A分数计算,老师B得分,老师B评分依据,老师B分数计算,分差,双评结果,仲裁得分,仲裁分析,用时(秒),随机延迟(秒),复核状态,复核原因,评分模型,模型A,模型B,仲裁模型\n';
+        const header = '时间,配置方案,模式,AI分数,最终分数,是否纠错,纠错理由,识别答案,AI评语,勤勉等级,勤勉加分,勤勉依据,双评模式,老师A得分,老师A评分依据,老师A分数计算,老师B得分,老师B评分依据,老师B分数计算,分差,双评结果,仲裁得分,仲裁分析,用时(秒),随机延迟(秒),复核状态,复核原因,评分模型,模型A,模型B,仲裁模型,置信度,置信度原因,错因,定档\n';
         const rows = records.map(r => {
             const time = new Date(r.timestamp).toLocaleString('zh-CN');
             const esc = s => '"' + String(s || '').replace(/"/g, '""') + '"';
@@ -669,7 +669,10 @@ const HistoryManager = {
                 d?.result === 'consensus' ? '共识' : d?.result === 'arbitration' ? '仲裁' : d?.result === 'average-fallback' ? '取平均' : '',
                 d?.arbScore ?? '', esc(d?.arbAnalysis ?? ''),
                 durSec, delaySec, r.reviewStatus === 'pending' ? '待复核' : r.reviewStatus === 'reviewed' ? '已复核' : '', esc(r.reviewReason || ''),
-                modelCell(d ? null : r.gradingModel), modelCell(d?.modelA), modelCell(d?.modelB), modelCell(d?.arbitrationModel)
+                modelCell(d ? null : r.gradingModel), modelCell(d?.modelA), modelCell(d?.modelB), modelCell(d?.arbitrationModel),
+                (r.confidence ?? ''), esc(r.confidenceReason || ''),
+                esc((r.errorTypes || []).map(e => `${e.type}(${e.severity})：${e.evidence || ''}`).join('；')),
+                esc(r.levelInfo ? `${r.levelInfo.name || ''} ${r.levelInfo.reason || ''}`.trim() : '')
             ].join(',');
         }).join('\n');
         this._download(header + rows, '评阅历史_' + this._fileTimestamp() + '.csv', 'text/csv;charset=utf-8');
@@ -1277,9 +1280,12 @@ function showHistoryPanel() {
                 <select id="hist-filter-preset"><option value="">全部方案</option></select>
                 <select id="hist-filter-status" aria-label="标记状态"><option value="">全部状态</option><option value="review">待复核</option><option value="marked">仅已标记·待回评</option><option value="submitted">仅未标记</option></select>
                 <div id="hist-filter-images-wrap" style="display:none;"><select id="hist-filter-images"><option value="">全部图片</option><option value="local">有图可导出</option><option value="remote">有图·无法导出</option><option value="none">无图</option></select></div>
+                <select id="hist-filter-confidence" aria-label="置信度"><option value="">全部置信度</option><option value="low">仅低置信度（&lt;0.7）</option></select>
+                <select id="hist-filter-error" aria-label="错因"><option value="">全部错因</option>${['审题偏差','要点遗漏','史实错误','时空错位','史料误读','史论脱节','表述失范','套话模板'].map(t=>`<option value="${t}">${t}</option>`).join('')}</select>
                 <button class="primary" id="hist-filter-apply">筛选</button>
                 <button id="hist-filter-reset">重置</button>
             </div>
+            <div id="hist-error-dist" style="padding:8px 22px;font-size:12px;color:#475569;line-height:1.7;"></div>
             <div class="hist-list" id="hist-list"></div>
         </div>
     `;
@@ -1316,6 +1322,8 @@ function showHistoryPanel() {
                 const status = ImageStore.getImageStatus(r.id).status;
                 if (status !== filterState.imageStatus) return false;
             }
+            if (filterState.confidence === 'low' && !(typeof r.confidence === 'number' && r.confidence < 0.7)) return false;
+            if (filterState.errorType && !(r.errorTypes || []).some(e => e && e.type === filterState.errorType)) return false;
             return true;
         });
     }
@@ -1330,6 +1338,16 @@ function showHistoryPanel() {
         el.textContent = filteredCount <= paginationState.pageSize
             ? prefix
             : `${prefix} · 第 ${paginationState.page}/${totalPages} 页`;
+        const distEl = document.getElementById('hist-error-dist');
+        if (distEl && typeof historyErrorDistribution === 'function') {
+            const { dist, papersWithErrors } = historyErrorDistribution(filtered);
+            const parts = Object.entries(dist).sort((a, b) => b[1].count - a[1].count)
+                .map(([t, v]) => `${t} ${v.count}次（高${v.high}/中${v.mid}）`);
+            const lowCount = filtered.filter(r => typeof r.confidence === 'number' && r.confidence < 0.7).length;
+            distEl.textContent = parts.length
+                ? `错因分布（当前筛选 ${filteredCount} 份，${papersWithErrors} 份有错因）：${parts.join(' · ')}${lowCount ? ` · 低置信度 ${lowCount} 份` : ''}`
+                : (lowCount ? `低置信度 ${lowCount} 份` : '');
+        }
     }
 
     const close = () => { overlay.remove(); panel.remove(); };
@@ -1347,18 +1365,22 @@ function showHistoryPanel() {
         filterState.presetName = presetSelect.value;
         filterState.markStatus = document.getElementById('hist-filter-status').value;
         filterState.imageStatus = document.getElementById('hist-filter-images').value;
+        filterState.confidence = document.getElementById('hist-filter-confidence').value;
+        filterState.errorType = document.getElementById('hist-filter-error').value;
         currentFilteredRecords = getFilteredRecords();
         paginationState.page = 1;
         updateCount(currentFilteredRecords);
         renderList(currentFilteredRecords);
     };
     document.getElementById('hist-filter-reset').onclick = () => {
-        filterState = { startDate: '', endDate: '', presetName: '', markStatus: '', imageStatus: '' };
+        filterState = { startDate: '', endDate: '', presetName: '', markStatus: '', imageStatus: '', confidence: '', errorType: '' };
         document.getElementById('hist-filter-start').value = '';
         document.getElementById('hist-filter-end').value = '';
         presetSelect.value = '';
         document.getElementById('hist-filter-status').value = '';
         document.getElementById('hist-filter-images').value = '';
+        document.getElementById('hist-filter-confidence').value = '';
+        document.getElementById('hist-filter-error').value = '';
         currentFilteredRecords = HistoryManager.records;
         paginationState.page = 1;
         updateCount(currentFilteredRecords);

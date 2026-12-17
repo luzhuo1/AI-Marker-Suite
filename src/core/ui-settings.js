@@ -952,6 +952,44 @@ function createSettingsPanel(options) {
                         <div class="form-group"><label>题目内容</label><div class="md-preview-container" id="question-preview"><div class="md-preview-content"></div><button class="md-edit-btn" data-field="question" data-label="题目内容">编辑</button></div></div>
                         <div class="form-group"><label>参考答案<span class="required-mark">*</span></label><div class="md-preview-container" id="answer-preview"><div class="md-preview-content"></div><button class="md-edit-btn" data-field="answer" data-label="参考答案">编辑</button></div><div class="field-error" data-for="standard-answer">请填写参考答案</div></div>
                         <div class="form-group"><label>评卷标准<span class="required-mark">*</span></label><div class="md-preview-container" id="rubric-preview"><div class="md-preview-content"></div><button class="md-edit-btn" data-field="rubric" data-label="评卷标准">编辑</button></div><div class="field-error" data-for="grading-rubric">请填写评卷标准</div></div>
+                        <div class="checkbox-group">
+                            <input type="checkbox" id="history-mode-enabled">
+                            <label for="history-mode-enabled">历史学科模式（采点给分 · 防宽泛化给分）</label>
+                        </div>
+                        <div style="margin-top:6px;">
+                            <button type="button" class="preset-btn" id="btn-history-split">AI 拆得分点（写入评卷标准）</button>
+                            <button type="button" class="preset-btn" id="btn-history-glossary" style="position:relative;margin-left:6px;">历史术语表管理<span id="history-glossary-badge" class="history-glossary-badge" style="display:none;margin-left:6px;padding:1px 7px;border-radius:999px;background:#d97706;color:#fff;font-size:11px;font-weight:700;"></span></button>
+                            <div class="mode-desc">开启历史模式后，填好题目、参考答案与满分，点此把参考答案拆成逐条得分点清单，审阅确认后写入评卷标准。AI 建议的新必含词会进入术语待审核队列，老师批准后才注入判分。</div>
+                        </div>
+                        <div id="history-strictness-wrap" style="margin-top:10px;">
+                            <div class="mode-segmented">
+                                <input type="radio" name="history-strictness" value="loose" id="history-strictness-loose">
+                                <label for="history-strictness-loose">宽松口径（日常作业）</label>
+                                <input type="radio" name="history-strictness" value="normal" id="history-strictness-normal" checked>
+                                <label for="history-strictness-normal">正常口径</label>
+                                <input type="radio" name="history-strictness" value="strict" id="history-strictness-strict">
+                                <label for="history-strictness-strict">严格口径（大考）</label>
+                            </div>
+                            <div class="mode-desc" id="history-strictness-desc">正常口径：证据规则保留，近义表述表达核心含义可给分，沾边给该点一半以内，术语口语化但意思准确可酌情给部分分。</div>
+                        </div>
+                        <div id="history-grade-mode-wrap" style="margin-top:10px;">
+                            <div class="mode-segmented">
+                                <input type="radio" name="history-grade-mode" value="point" id="history-mode-point" checked>
+                                <label for="history-mode-point">采点给分</label>
+                                <input type="radio" name="history-grade-mode" value="level" id="history-mode-level">
+                                <label for="history-mode-level">分层赋分（小论文/评析）</label>
+                            </div>
+                            <div id="history-levels-editor" style="display:none;margin-top:8px;">
+                                <div class="mode-desc">四档区间须0起、满分止、相邻档相接（下限=上一档上限+1）。默认按满分四等分，可编辑档位名称、区间与描述。</div>
+                                ${[0,1,2,3].map(i=>`<div style="display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap;">
+                                    <input type="text" id="history-level-name-${i}" style="width:84px;" aria-label="档位名称">
+                                    <input type="number" id="history-level-min-${i}" style="width:64px;" aria-label="档位下限">–
+                                    <input type="number" id="history-level-max-${i}" style="width:64px;" aria-label="档位上限">分
+                                    <input type="text" id="history-level-desc-${i}" style="flex:1;min-width:180px;" aria-label="档位描述" placeholder="档位描述">
+                                </div>`).join('')}
+                                <div id="history-levels-error" style="color:#d97706;font-size:12px;margin-top:6px;"></div>
+                            </div>
+                        </div>
                     </div>
                 </div>
 
@@ -2633,6 +2671,28 @@ function fillFormFromActivePreset() {
     }
 
     document.getElementById('bind-url-checkbox').checked = (PresetManager.data.bindings[currentUrlId] === PresetManager.data.active);
+    const historyModeEl = document.getElementById('history-mode-enabled');
+    if (historyModeEl) historyModeEl.checked = !!config.historyMode;
+    if (typeof updateHistoryGlossaryBadge === 'function') updateHistoryGlossaryBadge();
+    {
+        const st = (typeof historyStrictness === 'function') ? historyStrictness(config) : 'normal';
+        const stRadio = document.querySelector(`input[name="history-strictness"][value="${st}"]`);
+        if (stRadio) stRadio.checked = true;
+        const stDesc = document.getElementById('history-strictness-desc');
+        if (stDesc && typeof HISTORY_STRICTNESS_DESCS !== 'undefined') stDesc.textContent = HISTORY_STRICTNESS_DESCS[st];
+        const gm = (typeof historyGradeMode === 'function') ? historyGradeMode(config) : 'point';
+        const radio = document.querySelector(`input[name="history-grade-mode"][value="${gm}"]`);
+        if (radio) radio.checked = true;
+        const maxScore = (typeof resolveMaxScore === 'function') ? resolveMaxScore(config) : 0;
+        const levels = (typeof normalizeHistoryLevels === 'function') ? normalizeHistoryLevels(config, maxScore) : [];
+        levels.forEach((l, i) => {
+            const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+            set('history-level-name-' + i, l.name); set('history-level-min-' + i, l.min);
+            set('history-level-max-' + i, l.max); set('history-level-desc-' + i, l.desc);
+        });
+        const editor = document.getElementById('history-levels-editor');
+        if (editor) editor.style.display = gm === 'level' ? '' : 'none';
+    }
 
     // 分数设置
     const unitsList = document.getElementById('scoring-units-list');
@@ -4177,6 +4237,16 @@ function saveAISettings(event) {
         questionGuard: { enabled: questionGuardEnabled },
         answerReview: { enabled: document.getElementById('answer-review-enabled')?.checked === true, maxPending: reviewLimit },
         outputMode: outputMode,
+        historyMode: document.getElementById('history-mode-enabled')?.checked === true,
+        historyGradeMode: document.querySelector('input[name="history-grade-mode"]:checked')?.value === 'level' ? 'level' : 'point',
+        historyStrictness: (typeof normalizeHistoryStrictness === 'function')
+            ? normalizeHistoryStrictness(document.querySelector('input[name="history-strictness"]:checked')?.value) : 'normal',
+        historyLevels: [0,1,2,3].map(i => ({
+            name: document.getElementById('history-level-name-' + i)?.value?.trim() || '',
+            min: parseFloat(document.getElementById('history-level-min-' + i)?.value),
+            max: parseFloat(document.getElementById('history-level-max-' + i)?.value),
+            desc: document.getElementById('history-level-desc-' + i)?.value?.trim() || ''
+        })),
         answerChecks: readAnswerCheckSettings(document),
         answerStatusCheck: Object.values(readAnswerCheckSettings(document)).some(Boolean),
         referenceImageEvidenceCheck: document.getElementById('reference-image-evidence-check')?.checked === true,

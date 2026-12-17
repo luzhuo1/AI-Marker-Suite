@@ -856,6 +856,548 @@ render();
 }
 
 
+
+// ---------- 批改经验库（跨题保留试改纠错经验） ----------
+// 试改纠错时 AI 修订评分标准产生的口径规则，提炼为可复用经验条目；
+// 与术语表同流程：先入待审核队列，老师批准才入正式库并注入新题
+// 拆得分点与判分提示词。未批准/已拒绝/已停用不注入。
+const HISTORY_EXPERIENCE_STORAGE_KEY = 'ai-marker-history-experience-v1';
+const HISTORY_EXPERIENCE_TYPES = ['材料', '论述', '小论文', '通用'];
+let _historyExperienceMemory = null;
+const _historyExperienceHitSeen = new WeakSet();
+
+function normalizeHistoryExperienceType(value) {
+const t = String(value || '').trim();
+if (/小论文|评析|开放|论证题/.test(t)) return '小论文';
+if (/论述|评价|阐释|说明/.test(t)) return '论述';
+if (/材料|概括|提取|据材料/.test(t)) return '材料';
+return '通用';
+}
+
+// 按设问文本推断题型（注入筛选与经验归类共用）
+function inferHistoryQuestionType(questionText, config) {
+if (config && historyGradeMode(config) === 'level') return '小论文';
+const q = String(questionText || '');
+if (/小论文|评析|论证|自拟题目|围绕.*展开论述/.test(q)) return '小论文';
+if (/论述|评价|阐释|谈谈.*认识|说明.*理由/.test(q)) return '论述';
+if (/材料|根据材料|结合材料|概括|提取/.test(q)) return '材料';
+return '通用';
+}
+
+function normalizeHistoryExperienceRule(value) {
+return String(value || '').trim().replace(/\s+/g, ' ').replace(/^[-\d.、）)]+\s*/, '').trim();
+}
+
+function normalizeHistoryExperienceEntry(raw, fallbackSource) {
+if (!raw || typeof raw!== 'object') return null;
+const rule = normalizeHistoryExperienceRule(raw.rule || raw.text || raw.content);
+if (rule.length < 6) return null;
+return {
+id: String(raw.id || ('exp-' + normalizeHistoryGlossaryText(rule).slice(0, 24) + '-' + (Number(raw.createdAt) || 0))),
+rule,
+type: normalizeHistoryExperienceType(raw.type || raw.questionType),
+sourceQuestion: String(raw.sourceQuestion || raw.source || '').trim().slice(0, 120),
+enabled: raw.enabled!== false,
+hits: Math.max(0, Number(raw.hits) || 0),
+source: String(raw.sourceKind || fallbackSource || 'correction'),
+createdAt: Number(raw.createdAt) || 0,
+updatedAt: Number(raw.updatedAt) || 0
+};
+}
+
+function normalizeHistoryExperiencePending(raw) {
+const entry = normalizeHistoryExperienceEntry(raw);
+if (!entry) return null;
+return {
+...entry,
+status: 'pending',
+similarToId: String(raw.similarToId || ''),
+similarToRule: String(raw.similarToRule || ''),
+similarity: Number(raw.similarity) || 0,
+createdAt: entry.createdAt || Date.now()
+};
+}
+
+function normalizeHistoryExperienceData(raw) {
+let data = raw;
+if (typeof data === 'string') { try { data = JSON.parse(data);} catch (e) { data = null;}}
+if (!data || typeof data!== 'object') return { version: 1, entries: [], pending: [], rejected: []};
+const entries = []; const seen = new Set();
+for (const item of (Array.isArray(data.entries)? data.entries: [])) {
+const e = normalizeHistoryExperienceEntry(item);
+if (!e || seen.has(normalizeHistoryGlossaryText(e.rule))) continue;
+seen.add(normalizeHistoryGlossaryText(e.rule)); entries.push(e);
+}
+const pending = []; const pseen = new Set();
+for (const item of (Array.isArray(data.pending)? data.pending: [])) {
+const p = normalizeHistoryExperiencePending(item);
+if (!p || pseen.has(normalizeHistoryGlossaryText(p.rule)) || seen.has(normalizeHistoryGlossaryText(p.rule))) continue;
+pseen.add(normalizeHistoryGlossaryText(p.rule)); pending.push(p);
+}
+return { version: 1, entries, pending, rejected: splitHistoryGlossaryList(data.rejected || [])};
+}
+
+function loadHistoryExperience() {
+let raw = null;
+try { if (typeof GM_getValue === 'function') raw = GM_getValue(HISTORY_EXPERIENCE_STORAGE_KEY, null);} catch (e) { /* ignore */}
+if (raw == null) {
+try { if (typeof localStorage!== 'undefined') raw = localStorage.getItem(HISTORY_EXPERIENCE_STORAGE_KEY);} catch (e) { /* ignore */}
+}
+if (raw == null) raw = _historyExperienceMemory;
+return normalizeHistoryExperienceData(raw);
+}
+
+function saveHistoryExperience(data) {
+const normalized = normalizeHistoryExperienceData(data);
+const text = JSON.stringify(normalized);
+_historyExperienceMemory = text;
+try { if (typeof GM_setValue === 'function') GM_setValue(HISTORY_EXPERIENCE_STORAGE_KEY, text);} catch (e) { /* ignore */}
+try { if (typeof localStorage!== 'undefined') localStorage.setItem(HISTORY_EXPERIENCE_STORAGE_KEY, text);} catch (e) { /* ignore */}
+updateHistoryExperienceBadge(normalized);
+return normalized;
+}
+
+// 文本相似度：字符 bigram 的 Jaccard 系数（去标点空白）
+function historyExperienceSimilarity(a, b) {
+const norm = s => normalizeHistoryGlossaryText(s).replace(/[，。；：、,.!?！？「」『』（）()]/g, '');
+const grams = s => { const t = norm(s); const set = new Set(); for (let i = 0; i + 1 < t.length; i++) set.add(t.slice(i, i + 2)); return set;};
+const ga = grams(a), gb = grams(b);
+if (!ga.size ||!gb.size) return norm(a) === norm(b) && norm(a)? 1: 0;
+let inter = 0;
+for (const g of ga) if (gb.has(g)) inter++;
+const jaccard = inter / (ga.size + gb.size - inter);
+const containment = inter / Math.min(ga.size, gb.size);
+return Math.max(jaccard, containment * 0.85);
+}
+
+const HISTORY_EXPERIENCE_SIMILAR_THRESHOLD = 0.55;
+
+function findSimilarHistoryExperience(rule, data) {
+let best = null;
+for (const e of (data?.entries || [])) {
+const sim = historyExperienceSimilarity(rule, e.rule);
+if (sim >= HISTORY_EXPERIENCE_SIMILAR_THRESHOLD && (!best || sim > best.similarity)) {
+best = { entry: e, similarity: Math.round(sim * 100) / 100};
+}
+}
+return best;
+}
+
+// 从纠错材料提炼经验候选：优先 AI 输出的「可复用经验」行；
+// 无该字段时，老师纠错理由若含明确口径规则则作候选兜底。
+function extractHistoryExperienceCandidatesFromCorrection(input) {
+const candidates = [];
+const seen = new Set();
+const sourceQuestion = String(input?.question || input?.sourceQuestion || '').trim().slice(0, 120);
+const defaultType = inferHistoryQuestionType(input?.question || '', input?.config);
+const push = (rule, type) => {
+const text = normalizeHistoryExperienceRule(rule);
+const key = normalizeHistoryGlossaryText(text);
+if (text.length < 6 || seen.has(key)) return;
+if (/^(无|不变|暂无)/.test(text)) return;
+seen.add(key);
+candidates.push({ rule: text, type: normalizeHistoryExperienceType(type || defaultType), sourceQuestion, sourceKind: 'correction', createdAt: Date.now()});
+};
+const expText = String(input?.experienceText || '');
+for (const line of expText.split(/\r?\n/)) {
+const m = line.trim().match(/^\[(材料|论述|小论文|通用)\]\s*[：:、-]?\s*(.+)$/) || line.trim().match(/^(材料|论述|小论文|通用)\s*[：:、-]\s*(.+)$/);
+if (m) push(m[2], m[1]);
+else if (line.trim().length >= 8) push(line, defaultType);
+}
+if (!candidates.length) {
+const reason = String(input?.teacherReason || '').trim();
+if (reason.length >= 8 && /(须|才给分|不给分|最高|至多|按.+处理|不得|禁止|只.+不)/.test(reason)) {
+push(reason, defaultType);
+}
+}
+return candidates;
+}
+
+// 入待审核队列；与已有经验高度相似的标注 similarTo，提示合并而非新增。
+// 返回 { added, duplicates}：duplicates 为已标注相似的待审核条目。
+function queueHistoryExperienceCandidates(candidates) {
+const data = loadHistoryExperience();
+const rejected = new Set(data.rejected.map(normalizeHistoryGlossaryText));
+const existingKeys = new Set([
+...data.entries.map(e => normalizeHistoryGlossaryText(e.rule)),
+...data.pending.map(p => normalizeHistoryGlossaryText(p.rule))
+]);
+const added = []; const duplicates = [];
+for (const raw of (candidates || [])) {
+const candidate = normalizeHistoryExperiencePending(raw);
+if (!candidate) continue;
+const key = normalizeHistoryGlossaryText(candidate.rule);
+if (existingKeys.has(key) || rejected.has(key)) continue;
+const similar = findSimilarHistoryExperience(candidate.rule, data);
+if (similar) {
+candidate.similarToId = similar.entry.id;
+candidate.similarToRule = similar.entry.rule;
+candidate.similarity = similar.similarity;
+duplicates.push(candidate);
+}
+data.pending.push(candidate);
+existingKeys.add(key);
+added.push(candidate);
+}
+if (added.length) saveHistoryExperience(data);
+else updateHistoryExperienceBadge(data);
+return { added, duplicates};
+}
+
+function queueHistoryExperienceFromCorrection(input) {
+if (input?.config &&!isHistoryMode(input.config)) return { added: [], duplicates: []};
+return queueHistoryExperienceCandidates(extractHistoryExperienceCandidatesFromCorrection(input));
+}
+
+function approveHistoryExperiencePending(id, edits) {
+const data = loadHistoryExperience();
+const idx = data.pending.findIndex(p => p.id === id);
+if (idx < 0) return null;
+const pending = data.pending[idx];
+const merged = normalizeHistoryExperienceEntry({...pending,...(edits || {}), enabled: true, updatedAt: Date.now()});
+if (!merged) return null;
+data.pending.splice(idx, 1);
+merged.createdAt = merged.createdAt || Date.now();
+data.entries.push(merged);
+data.rejected = data.rejected.filter(x => normalizeHistoryGlossaryText(x)!== normalizeHistoryGlossaryText(merged.rule));
+saveHistoryExperience(data);
+return merged;
+}
+
+// 合并到相似的已有经验：不新增条目，已有条目命中+1 并刷新时间
+function mergeHistoryExperiencePending(id) {
+const data = loadHistoryExperience();
+const idx = data.pending.findIndex(p => p.id === id);
+if (idx < 0) return null;
+const pending = data.pending[idx];
+const target = data.entries.find(e => e.id === pending.similarToId)
+|| findSimilarHistoryExperience(pending.rule, data)?.entry;
+if (!target) return approveHistoryExperiencePending(id);
+data.pending.splice(idx, 1);
+target.hits = (target.hits || 0) + 1;
+target.updatedAt = Date.now();
+saveHistoryExperience(data);
+return target;
+}
+
+function rejectHistoryExperiencePending(id) {
+const data = loadHistoryExperience();
+const idx = data.pending.findIndex(p => p.id === id);
+if (idx < 0) return false;
+const [removed] = data.pending.splice(idx, 1);
+if (!data.rejected.some(x => normalizeHistoryGlossaryText(x) === normalizeHistoryGlossaryText(removed.rule))) {
+data.rejected.push(removed.rule);
+}
+saveHistoryExperience(data);
+return true;
+}
+
+function upsertHistoryExperienceEntry(raw) {
+const data = loadHistoryExperience();
+const entry = normalizeHistoryExperienceEntry({...(raw || {}), updatedAt: Date.now()}, 'teacher');
+if (!entry) return null;
+const idx = data.entries.findIndex(e => e.id === entry.id || normalizeHistoryGlossaryText(e.rule) === normalizeHistoryGlossaryText(entry.rule));
+if (idx >= 0) {
+entry.id = data.entries[idx].id;
+entry.createdAt = data.entries[idx].createdAt || entry.createdAt;
+entry.hits = raw && raw.hits!= null? entry.hits: data.entries[idx].hits;
+data.entries[idx] = entry;
+} else {
+if (!entry.createdAt) entry.createdAt = Date.now();
+data.entries.push(entry);
+}
+data.pending = data.pending.filter(p => normalizeHistoryGlossaryText(p.rule)!== normalizeHistoryGlossaryText(entry.rule));
+data.rejected = data.rejected.filter(x => normalizeHistoryGlossaryText(x)!== normalizeHistoryGlossaryText(entry.rule));
+saveHistoryExperience(data);
+return entry;
+}
+
+function deleteHistoryExperienceEntry(id) {
+const data = loadHistoryExperience();
+const before = data.entries.length;
+data.entries = data.entries.filter(e => e.id!== id);
+if (data.entries.length === before) return false;
+saveHistoryExperience(data);
+return true;
+}
+
+function setHistoryExperienceEntryEnabled(id, enabled) {
+const data = loadHistoryExperience();
+const entry = data.entries.find(e => e.id === id);
+if (!entry) return false;
+entry.enabled =!!enabled;
+entry.updatedAt = Date.now();
+saveHistoryExperience(data);
+return true;
+}
+
+function exportHistoryExperienceData(data) {
+const normalized = normalizeHistoryExperienceData(data || loadHistoryExperience());
+return JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), entries: normalized.entries, pending: normalized.pending, rejected: normalized.rejected}, null, 2);
+}
+
+function importHistoryExperienceData(input, mode) {
+let parsed = input;
+if (typeof parsed === 'string') parsed = JSON.parse(parsed);
+if (!parsed || typeof parsed!== 'object') throw new Error('经验库 JSON 格式不正确');
+const incoming = normalizeHistoryExperienceData(parsed);
+if (mode === 'replace') return saveHistoryExperience(incoming);
+const data = loadHistoryExperience();
+for (const entry of incoming.entries) {
+const idx = data.entries.findIndex(e => normalizeHistoryGlossaryText(e.rule) === normalizeHistoryGlossaryText(entry.rule));
+if (idx >= 0) data.entries[idx] = {...entry, id: data.entries[idx].id};
+else data.entries.push(entry);
+}
+const known = new Set([...data.entries,...data.pending].map(e => normalizeHistoryGlossaryText(e.rule)));
+for (const p of incoming.pending) {
+const key = normalizeHistoryGlossaryText(p.rule);
+if (!known.has(key)) { data.pending.push(p); known.add(key);}
+}
+data.rejected = splitHistoryGlossaryList([...(data.rejected || []),...(incoming.rejected || [])])
+.filter(x =>!known.has(normalizeHistoryGlossaryText(x)));
+return saveHistoryExperience(data);
+}
+
+// 按题型筛选相关经验：本题题型 + 通用，最多10条，命中多/新近优先
+function selectRelevantHistoryExperiences(questionType, data, limit) {
+const store = normalizeHistoryExperienceData(data || loadHistoryExperience());
+const type = normalizeHistoryExperienceType(questionType);
+return store.entries
+.filter(e => e.enabled && (e.type === '通用' || e.type === type))
+.sort((a, b) => (b.hits - a.hits) || (b.updatedAt - a.updatedAt) || (b.createdAt - a.createdAt))
+.slice(0, Math.max(1, Number(limit) || 10));
+}
+
+function recordHistoryExperienceHits(entries, dedupeKey) {
+if (!entries ||!entries.length) return;
+if (dedupeKey && typeof dedupeKey === 'object') {
+if (_historyExperienceHitSeen.has(dedupeKey)) return;
+_historyExperienceHitSeen.add(dedupeKey);
+}
+const data = loadHistoryExperience();
+const ids = new Set(entries.map(e => e.id));
+let changed = false;
+for (const e of data.entries) if (ids.has(e.id)) { e.hits = (e.hits || 0) + 1; changed = true;}
+if (changed) saveHistoryExperience(data);
+}
+
+function buildHistoryExperiencePromptSection(config) {
+if (!isHistoryMode(config)) return '';
+const questionText = historyGlossaryFieldText(config?.question);
+const type = inferHistoryQuestionType(questionText, config);
+const entries = selectRelevantHistoryExperiences(type);
+if (!entries.length) return '';
+recordHistoryExperienceHits(entries, config);
+return '\n\n\u3010批改经验库（老师已批准的历史批改口径经验，与本题题型相关）\u3011\n'
++ entries.map((e, i) => `${i + 1}. [${e.type}] ${e.rule}`).join('\n')
++ '\n经验使用规则：以上经验是过往试改纠错沉淀的口径补充，判分时须遵循；经验与本题评分标准/得分点清单冲突时，以本题标准为准，经验只补标准未写明的判定口径，不得据经验增删得分点或改动分值。';
+}
+
+// 拆得分点时注入的经验段（指导拆点尺度）
+function buildHistoryExperienceSplitSection(questionText, config) {
+const type = inferHistoryQuestionType(questionText || '', config);
+const entries = selectRelevantHistoryExperiences(type);
+if (!entries.length) return '';
+return '\n\n\u3010批改经验库（老师已批准的口径经验，拆点时参考）\u3011\n'
++ entries.map((e, i) => `${i + 1}. [${e.type}] ${e.rule}`).join('\n')
++ '\n拆点时把相关经验落实到对应条目的必含词与给分尺度文案中；经验与参考答案冲突时以参考答案为准，不得据经验增删得分点。';
+}
+
+function updateHistoryExperienceBadge(data) {
+if (typeof document === 'undefined') return;
+const store = normalizeHistoryExperienceData(data || loadHistoryExperience());
+const count = store.pending.length;
+document.querySelectorAll('#history-experience-badge,.history-experience-badge').forEach(el => {
+el.textContent = count? String(count): '';
+el.style.display = count? '': 'none';
+});
+const btn = document.getElementById('btn-history-experience');
+if (btn) btn.setAttribute('aria-label', count? `批改经验库管理，${count}条待审核`: '批改经验库管理');
+}
+
+function renderHistoryExperiencePending(container, pendingIds, options) {
+if (!container) return;
+const data = loadHistoryExperience();
+const ids = Array.isArray(pendingIds)? new Set(pendingIds): null;
+const pending = data.pending.filter(p =>!ids || ids.has(p.id));
+if (!pending.length) {
+container.innerHTML = options?.emptyText? `<div style="font-size:12px;color:#666;">${escapeHistoryGlossaryHtml(options.emptyText)}</div>`: '';
+return;
+}
+container.innerHTML = `
+<div style="margin-top:10px;padding:10px;border:1px solid #f2c94c;background:#fffbeb;border-radius:8px;">
+<div style="font-size:13px;font-weight:700;color:#8d6e00;margin-bottom:6px;">待审核批改经验（${pending.length}条）</div>
+<div style="font-size:12px;color:#666;line-height:1.6;margin-bottom:8px;">纠错沉淀的口径规则。未批准前不进正式经验库、不注入新题；批准后下一题拆点与判分自动带上。拒绝后同规则不再重复排队。</div>
+<div style="max-height:240px;overflow:auto;display:flex;flex-direction:column;gap:8px;">
+${pending.map(p => `
+<div style="background:#fff;border:1px solid #f0e0a6;border-radius:8px;padding:8px 10px;">
+<div style="display:flex;gap:8px;align-items:flex-start;justify-content:space-between;">
+<div style="font-size:13px;line-height:1.6;">
+<span style="background:#fef3c7;border-radius:4px;padding:0 6px;font-size:12px;">${escapeHistoryGlossaryHtml(p.type)}</span>
+${escapeHistoryGlossaryHtml(p.rule)}
+${p.sourceQuestion? `<div style="color:#888;font-size:12px;">来源题目：${escapeHistoryGlossaryHtml(p.sourceQuestion)}</div>`: ''}
+${p.similarToRule? `<div style="color:#b45309;font-size:12px;">⚠ 与已有经验高度相似（${Math.round((p.similarity || 0) * 100)}%）：「${escapeHistoryGlossaryHtml(p.similarToRule)}」，建议合并而非新增。</div>`: ''}
+</div>
+<div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;">
+${options?.onEditPending? `<button type="button" data-he-edit-pending="${escapeHistoryGlossaryHtml(p.id)}" style="padding:5px 10px;border:1px solid #1d4ed8;color:#1d4ed8;background:#eff6ff;border-radius:6px;cursor:pointer;">编辑审核</button>`: ''}
+${p.similarToRule? `<button type="button" data-he-merge="${escapeHistoryGlossaryHtml(p.id)}" style="padding:5px 10px;border:none;background:#d97706;color:#fff;border-radius:6px;cursor:pointer;">合并到已有</button>`: ''}
+<button type="button" data-he-approve="${escapeHistoryGlossaryHtml(p.id)}" style="padding:5px 10px;border:none;background:#15803d;color:#fff;border-radius:6px;cursor:pointer;">批准</button>
+<button type="button" data-he-reject="${escapeHistoryGlossaryHtml(p.id)}" style="padding:5px 10px;border:1px solid #ccc;background:#fff;border-radius:6px;cursor:pointer;">拒绝</button>
+</div>
+</div>
+</div>`).join('')}
+</div>
+</div>`;
+const bind = (attr, fn) => container.querySelectorAll(`[data-he-${attr}]`).forEach(btn => {
+btn.onclick = () => { fn(btn.getAttribute(`data-he-${attr}`)); renderHistoryExperiencePending(container, pendingIds, options); if (typeof options?.onChange === 'function') options.onChange();};
+});
+bind('approve', id => approveHistoryExperiencePending(id));
+bind('merge', id => mergeHistoryExperiencePending(id));
+bind('reject', id => rejectHistoryExperiencePending(id));
+container.querySelectorAll('[data-he-edit-pending]').forEach(btn => {
+btn.onclick = () => {
+const p = loadHistoryExperience().pending.find(x => x.id === btn.getAttribute('data-he-edit-pending'));
+if (p && typeof options?.onEditPending === 'function') options.onEditPending(p);
+};
+});
+}
+
+function showHistoryExperienceManager() {
+if (typeof document === 'undefined') return;
+document.getElementById('history-experience-manager')?.remove();
+const overlay = document.createElement('div');
+overlay.id = 'history-experience-manager';
+overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:2147483647;display:flex;align-items:center;justify-content:center;';
+overlay.innerHTML = `
+<div style="background:#fff;border-radius:12px;width:min(900px,96vw);max-height:92vh;display:flex;flex-direction:column;padding:18px;box-shadow:0 12px 40px rgba(0,0,0,.25);color:#1f2937;">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+<div>
+<div style="font-size:17px;font-weight:700;">批改经验库管理</div>
+<div style="font-size:12px;color:#666;margin-top:3px;">试改纠错沉淀的口径规则跨题复用：批准且启用的经验按题型注入新题拆点与判分；与本题标准冲突时以本题标准为准。</div>
+</div>
+<button id="he-close" style="border:none;background:transparent;font-size:22px;cursor:pointer;">×</button>
+</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 10px;">
+<input id="he-search" type="search" placeholder="搜索经验规则或来源题目" style="flex:1;min-width:220px;padding:8px 10px;border:1px solid #ddd;border-radius:8px;">
+<button id="he-new" style="padding:8px 14px;border:none;background:#1d4ed8;color:#fff;border-radius:8px;cursor:pointer;">新增经验</button>
+<button id="he-export" style="padding:8px 14px;border:1px solid #1d4ed8;color:#1d4ed8;background:#eff6ff;border-radius:8px;cursor:pointer;">导出 JSON</button>
+<label style="padding:8px 14px;border:1px solid #1d4ed8;color:#1d4ed8;background:#eff6ff;border-radius:8px;cursor:pointer;">导入 JSON<input id="he-import" type="file" accept=".json,application/json" hidden></label>
+</div>
+<div id="he-status" style="font-size:12px;color:#666;min-height:18px;"></div>
+<div style="overflow:auto;padding-right:4px;">
+<div id="he-pending"></div>
+<div id="he-editor" style="display:none;margin:12px 0;padding:12px;border:1px solid #dbeafe;background:#eff6ff;border-radius:10px;">
+<div id="he-editor-title" style="font-weight:700;margin-bottom:8px;">编辑经验</div>
+<input id="he-edit-id" type="hidden">
+<label style="display:block;font-size:12px;">经验规则<textarea id="he-edit-rule" rows="2" style="width:100%;margin-top:4px;padding:8px;border:1px solid #ccc;border-radius:7px;line-height:1.6;"></textarea></label>
+<div style="display:flex;gap:12px;align-items:center;margin-top:8px;flex-wrap:wrap;">
+<label style="font-size:12px;">适用题型<select id="he-edit-type" style="margin-left:6px;padding:6px;border:1px solid #ccc;border-radius:7px;">${HISTORY_EXPERIENCE_TYPES.map(t => `<option value="${t}">${t}</option>`).join('')}</select></label>
+<label style="display:flex;gap:6px;align-items:center;font-size:13px;"><input id="he-edit-enabled" type="checkbox" checked>启用并注入</label>
+</div>
+<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+<button id="he-edit-cancel" style="padding:7px 14px;border:1px solid #ccc;background:#fff;border-radius:7px;cursor:pointer;">取消编辑</button>
+<button id="he-edit-save" style="padding:7px 14px;border:none;background:#1d4ed8;color:#fff;border-radius:7px;cursor:pointer;">保存经验</button>
+</div>
+</div>
+<div id="he-list" style="display:flex;flex-direction:column;gap:8px;margin-top:10px;"></div>
+</div>
+</div>`;
+document.body.appendChild(overlay);
+const $ = id => overlay.querySelector('#' + id);
+const statusEl = $('he-status');
+let editingPendingId = '';
+const setStatus = text => { statusEl.textContent = text || '';};
+const openEditor = (entry, pendingId) => {
+editingPendingId = pendingId || '';
+$('he-editor').style.display = '';
+$('he-editor-title').textContent = pendingId? '审核并编辑待审核经验': (entry?.id? '编辑经验': '新增经验');
+$('he-edit-id').value = entry?.id || '';
+$('he-edit-rule').value = entry?.rule || '';
+$('he-edit-type').value = normalizeHistoryExperienceType(entry?.type);
+$('he-edit-enabled').checked = entry?.enabled!== false;
+$('he-edit-rule').focus();
+};
+const closeEditor = () => { editingPendingId = ''; $('he-editor').style.display = 'none';};
+const render = () => {
+const data = loadHistoryExperience();
+updateHistoryExperienceBadge(data);
+renderHistoryExperiencePending($('he-pending'), null, { onChange: render, onEditPending: p => openEditor(p, p.id)});
+const query = normalizeHistoryGlossaryText($('he-search').value);
+const entries = data.entries.filter(e =>!query
+|| normalizeHistoryGlossaryText(e.rule + e.sourceQuestion + e.type).includes(query));
+$('he-list').innerHTML = entries.length? entries.map(e => `
+<div style="border:1px solid #e5e7eb;border-radius:10px;padding:10px 12px;opacity:${e.enabled? '1': '.62'};">
+<div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">
+<div style="line-height:1.65;font-size:13px;">
+<span style="background:#dbeafe;border-radius:4px;padding:0 6px;font-size:12px;">${escapeHistoryGlossaryHtml(e.type)}</span>
+${escapeHistoryGlossaryHtml(e.rule)}
+<div style="color:#888;font-size:12px;">命中 ${e.hits || 0} 次${e.sourceQuestion? ' · 来源题目：' + escapeHistoryGlossaryHtml(e.sourceQuestion): ''}${e.enabled? '': ' · 已停用'}</div>
+</div>
+<div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;">
+<label style="font-size:12px;display:flex;gap:4px;align-items:center;"><input type="checkbox" data-he-enabled="${escapeHistoryGlossaryHtml(e.id)}" ${e.enabled? 'checked': ''}>启用</label>
+<button data-he-edit="${escapeHistoryGlossaryHtml(e.id)}" style="padding:5px 10px;border:1px solid #1d4ed8;color:#1d4ed8;background:#eff6ff;border-radius:6px;cursor:pointer;">编辑</button>
+<button data-he-delete="${escapeHistoryGlossaryHtml(e.id)}" style="padding:5px 10px;border:1px solid #fca5a5;color:#b91c1c;background:#fef2f2;border-radius:6px;cursor:pointer;">删除</button>
+</div>
+</div>
+</div>`).join(''): '<div style="font-size:13px;color:#666;padding:16px;text-align:center;">暂无经验。试改纠错后，AI 提炼的口径规则会进入待审核队列，批准后出现在这里。</div>';
+overlay.querySelectorAll('[data-he-enabled]').forEach(el => {
+el.onchange = () => { setHistoryExperienceEntryEnabled(el.getAttribute('data-he-enabled'), el.checked); render();};
+});
+overlay.querySelectorAll('[data-he-edit]').forEach(btn => {
+btn.onclick = () => {
+const entry = loadHistoryExperience().entries.find(e => e.id === btn.getAttribute('data-he-edit'));
+if (entry) openEditor(entry, '');
+};
+});
+overlay.querySelectorAll('[data-he-delete]').forEach(btn => {
+btn.onclick = () => {
+const entry = loadHistoryExperience().entries.find(e => e.id === btn.getAttribute('data-he-delete'));
+if (entry && confirm(`删除经验「${entry.rule}」？`)) { deleteHistoryExperienceEntry(entry.id); setStatus('已删除该经验。'); render();}
+};
+});
+setStatus(`正式经验 ${data.entries.length} 条（启用 ${data.entries.filter(e => e.enabled).length} 条），待审核 ${data.pending.length} 条。`);
+};
+$('he-close').onclick = () => overlay.remove();
+overlay.onclick = e => { if (e.target === overlay) overlay.remove();};
+$('he-search').addEventListener('input', render);
+$('he-new').onclick = () => openEditor({ enabled: true, type: '通用'}, '');
+$('he-edit-cancel').onclick = closeEditor;
+$('he-edit-save').onclick = () => {
+const rule = $('he-edit-rule').value.trim();
+if (rule.length < 6) { setStatus('经验规则太短，请写清口径。'); return;}
+const edits = { id: $('he-edit-id').value || undefined, rule, type: $('he-edit-type').value, enabled: $('he-edit-enabled').checked};
+if (editingPendingId) approveHistoryExperiencePending(editingPendingId, edits);
+else upsertHistoryExperienceEntry(edits);
+closeEditor();
+setStatus('已保存经验。');
+render();
+};
+$('he-export').onclick = () => {
+const blob = new Blob([exportHistoryExperienceData()], { type: 'application/json;charset=utf-8'});
+const url = URL.createObjectURL(blob);
+const a = document.createElement('a');
+a.href = url;
+a.download = 'ai-marker-history-experience.json';
+a.click();
+setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+$('he-import').addEventListener('change', async e => {
+const file = e.target.files && e.target.files[0];
+if (!file) return;
+try {
+const text = await file.text();
+const replace = confirm('导入经验库：点「确定」替换当前经验库；点「取消」合并导入（同规则以导入文件为准）。');
+const data = importHistoryExperienceData(text, replace? 'replace': 'merge');
+setStatus(`导入完成：正式经验 ${data.entries.length} 条，待审核 ${data.pending.length} 条。`);
+render();
+} catch (err) {
+setStatus('导入失败：' + (err?.message || err));
+} finally { e.target.value = '';}
+});
+render();
+}
+
+
 // ---------- 评分提示词注入：学科背景 + 防宽泛化硬约束 ----------
 function buildHistoryPromptSection(config) {
 if (!isHistoryMode(config)) return '';
@@ -875,6 +1417,7 @@ let body = `
 : strictness === 'loose' ? '术语意思对即可：同义、口语化表述表达核心含义且史实方向正确的接受（如把「君主专制」写成「皇帝说了算」但意思对可给分）；术语错用、与混淆概念张冠李戴的不给分。'
 : '术语以准确为先：近义表述表达核心含义可给分；口语化表述意思准确可酌情给部分分（如「皇帝独裁」至多给该点一半），术语写错、与混淆概念张冠李戴的不给分。'}`;
 body += buildHistoryGlossaryPromptSection(config);
+body += buildHistoryExperiencePromptSection(config);
 if (levelMode) {
 const levels = normalizeHistoryLevels(config, maxScore);
 body += `
@@ -958,6 +1501,8 @@ ${input.answer || '（未提供）'}
 
 【本题满分】${maxScore}分
 【当前评分口径】${strictnessLabel}档：${HISTORY_STRICTNESS_DESCS[strictness]}拆点条数与分值分配不受口径影响，只影响每条给分尺度文案。
+
+${buildHistoryExperienceSplitSection(input.question || '', input.config)}
 
 【拆点规则——按参考答案结构拆，先数答案的点再分配分值】
 总预算只有${maxScore}分，一分都不能超。
@@ -1219,7 +1764,7 @@ if (typeof showToast === 'function') showToast('得分点清单已写入评卷�
 };
 try {
 const callConfig = PresetManager.getActiveCallConfig();
-const promptText = buildSplitPointsPrompt({ question, answer, maxScore, strictness});
+const promptText = buildSplitPointsPrompt({ question, answer, maxScore, strictness, config: (typeof PresetManager !== 'undefined' && PresetManager.getCurrentConfig?.()) || { historyMode: true, historyStrictness: strictness } });
 let raw = await callAI(promptText, [], callConfig, (streamed) => { textEl.value = streamed;});
 let points = parseSplitPoints(raw);
 // 自动修正回路：合计≠满分时把清单发回模型调整分值重拆，最多重试2次（条数由答案决定，不因条数多触发）
@@ -1258,6 +1803,10 @@ if (typeof document !== 'undefined') {
         if (e.target && (e.target.id === 'btn-history-glossary' || e.target.closest?.('#btn-history-glossary'))) {
             e.preventDefault();
             showHistoryGlossaryManager();
+        }
+        if (e.target && (e.target.id === 'btn-history-experience' || e.target.closest?.('#btn-history-experience'))) {
+            e.preventDefault();
+            showHistoryExperienceManager();
         }
     });
     document.addEventListener('change', (e) => {

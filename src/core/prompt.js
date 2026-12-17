@@ -591,13 +591,14 @@ function parsePromptModification(text) {
     const question = extract(['新题目内容']) || '不变';
     const answer = extract(['新参考答案', '新答案']) || '不变';
     const rubric = extract(['新评分标准', '评分标准']) || '不变';
+    const experience = extract(['可复用经验']) || '';
 
     if (answer === '不变' && rubric === '不变') {
         console.warn('[纠错] ⚠️ AI 响应中参考答案和评分标准均为"不变"，原文如下：\n' + text.slice(0, 500));
     }
     console.log(`[纠错] 解析结果 — 理由: ${reason.slice(0, 60)}... | 答案: ${answer === '不变' ? '不变' : answer.slice(0, 60) + '...'} | 标准: ${rubric === '不变' ? '不变' : rubric.slice(0, 60) + '...'}`);
 
-    return { reason, question, answer, rubric };
+    return { reason, question, answer, rubric, experience: experience === '不变' ? '' : experience };
 }
 
 // ========== 分小题提示词组装 ==========

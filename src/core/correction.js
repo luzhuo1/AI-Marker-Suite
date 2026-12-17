@@ -310,6 +310,22 @@ function showCorrectionPanel(context) {
         }
         return added;
     }
+    let historyExperiencePendingIds = [];
+    function queueCorrectionExperience(experienceText) {
+        if (!context.config?.historyMode || typeof queueHistoryExperienceFromCorrection !== 'function') return { added: [], duplicates: [] };
+        const result = queueHistoryExperienceFromCorrection({
+            config: context.config,
+            experienceText: experienceText || '',
+            teacherReason: feedback?.teacherReason || savedReasonText || '',
+            question: extractFieldText(context.config.question)
+        });
+        historyExperiencePendingIds = loadHistoryExperience().pending.map(p => p.id);
+        const container = document.getElementById('cor-history-experience');
+        if (container && typeof renderHistoryExperiencePending === 'function') {
+            renderHistoryExperiencePending(container, result.added.map(p => p.id));
+        }
+        return result;
+    }
 
     function updateStepsBar() {
         const bar = document.getElementById('cor-steps-bar');
@@ -608,6 +624,7 @@ function showCorrectionPanel(context) {
                 </div>
             </div>
             <div id="cor-history-glossary"></div>
+            <div id="cor-history-experience"></div>
         `;
         footer.innerHTML = `
             <button class="ai-modal-btn-cancel" id="cor-cancel2">返回修改</button>
@@ -749,6 +766,7 @@ function showCorrectionPanel(context) {
             corRenderPreview('cor-answer-preview', editedAnswer);
             corRenderPreview('cor-rubric-preview', editedRubric);
             queueCorrectionGlossary(editedRubric);
+            queueCorrectionExperience(analysisResult.experience);
 
             const confirmBtn = document.getElementById('cor-confirm-score');
             if (confirmBtn) {
@@ -840,7 +858,8 @@ ${scoreComparison}
 修改理由：[分析差异的原因和改进方向]
 新题目内容：[修改后的题目内容，或写"不变"]
 新参考答案：[修改后的参考答案，或写"不变"]
-新评分标准：[修改后的评分标准，或写"不变"]`;
+新评分标准：[修改后的评分标准，或写"不变"]${context.config?.historyMode ? `
+可复用经验：[把本次纠错确立的、可跨题复用的历史批改口径规则逐条列出，每行一条，格式「[题型] 规则」，题型从材料/论述/小论文/通用四选一，如「[材料] 材料题概括类要点须含材料关键词才给分」「[论述] 评价类题只表态无论证最高给一半」。只写口径规则，不写本题具体史实内容；没有可复用经验时写"无"]` : ''}`;
 
     // 使用 callConfig（含 endpoint/apiKey/model）调用 API，config 仅用于构建提示词
     const apiConfig = context.callConfig || context.config;

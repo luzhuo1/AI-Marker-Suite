@@ -959,7 +959,8 @@ function createSettingsPanel(options) {
                         <div style="margin-top:6px;">
                             <button type="button" class="preset-btn" id="btn-history-split">AI 拆得分点（写入评卷标准）</button>
                             <button type="button" class="preset-btn" id="btn-history-glossary" style="position:relative;margin-left:6px;">历史术语表管理<span id="history-glossary-badge" class="history-glossary-badge" style="display:none;margin-left:6px;padding:1px 7px;border-radius:999px;background:#d97706;color:#fff;font-size:11px;font-weight:700;"></span></button>
-                            <div class="mode-desc">开启历史模式后，填好题目、参考答案与满分，点此把参考答案拆成逐条得分点清单，审阅确认后写入评卷标准。AI 建议的新必含词会进入术语待审核队列，老师批准后才注入判分。</div>
+                            <button type="button" class="preset-btn" id="btn-history-experience" style="position:relative;margin-left:6px;">批改经验库管理<span id="history-experience-badge" class="history-experience-badge" style="display:none;margin-left:6px;padding:1px 7px;border-radius:999px;background:#d97706;color:#fff;font-size:11px;font-weight:700;"></span></button>
+                            <div class="mode-desc">开启历史模式后，填好题目、参考答案与满分，点此把参考答案拆成逐条得分点清单，审阅确认后写入评卷标准。AI 建议的新必含词会进入术语待审核队列，老师批准后才注入判分。试改纠错沉淀的口径经验进入经验库待审核，批准后跨题注入新题拆点与判分，下一题不用重新试错。</div>
                         </div>
                         <div id="history-strictness-wrap" style="margin-top:10px;">
                             <div class="mode-segmented">
@@ -2674,6 +2675,7 @@ function fillFormFromActivePreset() {
     const historyModeEl = document.getElementById('history-mode-enabled');
     if (historyModeEl) historyModeEl.checked = !!config.historyMode;
     if (typeof updateHistoryGlossaryBadge === 'function') updateHistoryGlossaryBadge();
+    if (typeof updateHistoryExperienceBadge === 'function') updateHistoryExperienceBadge();
     {
         const st = (typeof historyStrictness === 'function') ? historyStrictness(config) : 'normal';
         const stRadio = document.querySelector(`input[name="history-strictness"][value="${st}"]`);
